@@ -1,0 +1,112 @@
+# ==============================================================================
+# SiNGR-VA Project .gitignore
+# Prevents large medical imaging datasets, heavy model weights, and caches
+# from bloating git or exceeding GitHub's 100MB file limit.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. Virtual Environments & Packages
+# ------------------------------------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# ------------------------------------------------------------------------------
+# 2. Python Bytecode & Cache
+# ------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.pytest_cache/
+.mypy_cache/
+
+# ------------------------------------------------------------------------------
+# 3. Medical Imaging Data & Atlases (Gigabytes in size)
+# ------------------------------------------------------------------------------
+data/
+nilearn_data/
+*.nii
+*.nii.gz
+*.dcm
+*.mha
+*.mhd
+*.nrrd
+
+# ------------------------------------------------------------------------------
+# 4. Large Deep Learning Model Weights & Checkpoints (>100MB)
+# ------------------------------------------------------------------------------
+model/*.pt
+model/*.pth
+model/*.ckpt
+model/*.bin
+model/*.onnx
+model/*.h5
+*.pt
+*.pth
+*.ckpt
+
+# Keep model directory structure tracked via .gitkeep
+!model/.gitkeep
+
+# ------------------------------------------------------------------------------
+# 5. Pipeline Generated Outputs & Frontend Build/Deps
+# ------------------------------------------------------------------------------
+backend/.cache/
+*.npz
+node_modules/
+frontend/dist/
+va_outputs/*.npy
+va_outputs/*.png
+va_outputs/*.jpg
+va_outputs/*.jpeg
+!va_outputs/.gitkeep
+
+# ------------------------------------------------------------------------------
+# 6. Streamlit Cache & Secrets
+# ------------------------------------------------------------------------------
+.streamlit/secrets.toml
+
+# ------------------------------------------------------------------------------
+# 7. IDE & Editor Specific Files
+# ------------------------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.ipynb_checkpoints/
+
+# ------------------------------------------------------------------------------
+# 8. Operating System Artifacts
+# ------------------------------------------------------------------------------
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+[Dd]esktop.ini
+
+description.txt
+paper/

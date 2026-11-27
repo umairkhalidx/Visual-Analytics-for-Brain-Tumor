@@ -1,0 +1,14 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+torchvision
+monai
+nibabel
+scipy
+numpy
+matplotlib
+huggingface_hub
+nilearn
+fastapi 
+uvicorn[standard]
+scikit-image
+einops
