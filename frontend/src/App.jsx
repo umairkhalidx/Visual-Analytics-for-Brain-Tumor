@@ -79,7 +79,8 @@ export default function App() {
     gt: false,
   })
   const [atlasSlice, setAtlasSlice] = useState(null)
-  const [activeRegionId, setActiveRegionId] = useState(null)
+  const [selectedRegionIds, setSelectedRegionIds] = useState([])
+  const [regionMeshCache, setRegionMeshCache] = useState({})
   const [showAnalytics, setShowAnalytics] = useState(false)
   const [fullscreenBrain, setFullscreenBrain] = useState(null) // null | '2d' | '3d'
   const [hint, setHint] = useState(null)
@@ -89,16 +90,22 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false
-    async function loadPatients() {
+    async function loadPatients(attempt = 0) {
       try {
         const res = await fetch('/api/patients')
         if (!res.ok) throw new Error(`Failed to fetch patients (${res.status})`)
         const data = await res.json()
         if (cancelled) return
+        setError('')
         setPatients(data)
         if (data.length > 0) setSelectedPatient(data[0].id)
       } catch (err) {
-        if (!cancelled) setError(err.message)
+        if (cancelled) return
+        if (attempt < 6) {
+          setTimeout(() => loadPatients(attempt + 1), 1500)
+        } else {
+          setError(err.message)
+        }
       }
     }
     loadPatients()
@@ -117,6 +124,7 @@ export default function App() {
     setSelectedPatient(nextId)
     setAnalysisData(null)
     setRefineData(null)
+    setSelectedRegionIds([])
     setFgSeeds([])
     setBgSeeds([])
   }
@@ -216,6 +224,57 @@ export default function App() {
       }
     },
     [selectedPatient, region, plane, atlasType]
+  )
+
+  function toggleRegionId(id) {
+    setSelectedRegionIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    )
+  }
+
+  useEffect(() => {
+    if (!selectedPatient || selectedRegionIds.length === 0) return
+    const missing = selectedRegionIds.filter((id) => !regionMeshCache[`${selectedPatient}:${atlasType}:${id}`])
+    if (missing.length === 0) return
+
+    let cancelled = false
+    async function loadMissingMeshes() {
+      const results = await Promise.all(
+        missing.map(async (id) => {
+          try {
+            const res = await fetch(
+              `/api/patients/${selectedPatient}/region_mesh?region_id=${id}&atlas_type=${atlasType}`
+            )
+            if (!res.ok) return null
+            return [id, await res.json()]
+          } catch {
+            return null
+          }
+        })
+      )
+      if (cancelled) return
+      setRegionMeshCache((prev) => {
+        const next = { ...prev }
+        for (const entry of results) {
+          if (entry) {
+            next[`${selectedPatient}:${atlasType}:${entry[0]}`] = entry[1]
+          }
+        }
+        return next
+      })
+    }
+    loadMissingMeshes()
+    return () => {
+      cancelled = true
+    }
+  }, [selectedRegionIds, selectedPatient, atlasType, regionMeshCache])
+
+  const selectedRegionMeshes = useMemo(
+    () =>
+      selectedRegionIds
+        .map((id) => regionMeshCache[`${selectedPatient}:${atlasType}:${id}`])
+        .filter(Boolean),
+    [selectedRegionIds, regionMeshCache, selectedPatient, atlasType]
   )
 
   const hasAnalysis = Boolean(analysisData)
@@ -582,7 +641,7 @@ export default function App() {
                 ? 'Running 3D Inference...'
                 : analysisData
                   ? 'Jump to Peak Uncertainty'
-                  : 'Run Segmentation'}
+                  : 'Run AI Detection'}
             </button>
           </section>
 
@@ -940,25 +999,32 @@ export default function App() {
                     <BrainSliceMap
                       overlays={refineData?.overlays}
                       atlasLabels={analysisData?.atlas_labels}
-                      activeRegionId={activeRegionId}
-                      onSelectRegion={setActiveRegionId}
+                      selectedRegionIds={selectedRegionIds}
+                      onToggleRegion={toggleRegionId}
                       onToggleFullscreen={() => setFullscreenBrain('2d')}
                     />
                   </div>
                   <div className="va-chart-card">
                     <RegionRiskList
                       atlasRisk={refineData?.atlas_risk}
-                      activeRegionId={activeRegionId}
-                      onSelectRegion={setActiveRegionId}
+                      selectedRegionIds={selectedRegionIds}
+                      onToggleRegion={toggleRegionId}
+                      onClearRegions={() => setSelectedRegionIds([])}
                     />
                   </div>
                   <div className="va-chart-card">
                     <GlassBrain3D
                       glassBrain3d={analysisData?.glass_brain_3d}
+                      regionMeshes={selectedRegionMeshes}
+                      atlasLabels={analysisData?.atlas_labels}
+                      atlasRisk={refineData?.atlas_risk}
+                      selectedRegionIds={selectedRegionIds}
+                      onToggleRegion={toggleRegionId}
+                      onClearRegions={() => setSelectedRegionIds([])}
                       onToggleFullscreen={() => setFullscreenBrain('3d')}
                     />
                   </div>
-                  <div className="va-chart-card" style={{ gridColumn: '1 / -1', minHeight: 290 }}>
+                  <div className="va-chart-card" style={{ gridColumn: '1 / -1', minHeight: 345 }}>
                     <AnatomicalRiskChart atlasRisk={refineData?.atlas_risk} />
                   </div>
                 </div>
@@ -974,14 +1040,20 @@ export default function App() {
             <BrainSliceMap
               overlays={refineData?.overlays}
               atlasLabels={analysisData?.atlas_labels}
-              activeRegionId={activeRegionId}
-              onSelectRegion={setActiveRegionId}
+              selectedRegionIds={selectedRegionIds}
+              onToggleRegion={toggleRegionId}
               isFullscreen
               onToggleFullscreen={() => setFullscreenBrain(null)}
             />
           ) : (
             <GlassBrain3D
               glassBrain3d={analysisData?.glass_brain_3d}
+              regionMeshes={selectedRegionMeshes}
+              atlasLabels={analysisData?.atlas_labels}
+              atlasRisk={refineData?.atlas_risk}
+              selectedRegionIds={selectedRegionIds}
+              onToggleRegion={toggleRegionId}
+              onClearRegions={() => setSelectedRegionIds([])}
               isFullscreen
               onToggleFullscreen={() => setFullscreenBrain(null)}
             />

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+from contextlib import asynccontextmanager
 from typing import Literal
 
 import numpy as np
@@ -12,8 +13,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from backend.atlas_mapper import AtlasType, get_aligned_atlas_for_patient, summarize_atlas_overlap
+from backend.atlas_mapper import (
+    AtlasType,
+    ensure_atlases_available,
+    get_aligned_atlas_for_patient,
+    summarize_atlas_overlap,
+)
 from backend.brainseg_inference import (
+    MODEL_WEIGHTS_PATH,
     REGION_CHANNELS,
     get_gt_region_mask,
     run_brainseg_inference,
@@ -40,13 +47,41 @@ ModalityType = Literal["flair", "t1ce", "t1", "t2"]
 REGION_COLORS = {
     "wt": (6, 182, 212),    # Cyan
     "tc": (245, 158, 11),   # Amber
-    "et": (244, 63, 94),    # Rose
+    "et": (235, 32, 32),    # Prominent Red
 }
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Verify dataset, model weights, and atlases on backend startup."""
+    patients = list_patients()
+    if not patients:
+        print(
+            "[Startup][WARNING] BraTS 2020 dataset not found in 'data/'. "
+            "Download from https://www.kaggle.com/datasets/awsaf49/brats20-dataset-training-validation "
+            "and place BraTS2020_TrainingData & BraTS2020_ValidationData inside data/."
+        )
+    else:
+        print(f"[Startup] BraTS 2020 dataset ready ({len(patients)} subjects).")
+
+    if not MODEL_WEIGHTS_PATH.is_file():
+        print(
+            f"[Startup][WARNING] BrainSegFounder weights missing at '{MODEL_WEIGHTS_PATH}'. "
+            "Download 'model_weights_BRATS-finetune.pt' from "
+            "https://huggingface.co/smilelab/BrainSegFounder/tree/main and place it in model/."
+        )
+    else:
+        print(f"[Startup] Model weights ready ({MODEL_WEIGHTS_PATH.name}).")
+
+    if ensure_atlases_available():
+        print("[Startup] Harvard-Oxford atlases ready.")
+    yield
+
 
 app = FastAPI(
     title="SiNGR-VA API",
     description="Visual Analytics backend for BraTS2020 + BrainSegFounder + SiNGR",
     version="0.2.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -92,38 +127,39 @@ def _build_mask_overlay(mask: np.ndarray, boundary: np.ndarray, color: tuple[int
     """Render semi-transparent tumor fill + crisp outer boundary contour."""
     h, w = mask.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    is_red = color[0] > 200 and color[1] < 60
     rgba[mask, 0] = color[0]
     rgba[mask, 1] = color[1]
     rgba[mask, 2] = color[2]
-    rgba[mask, 3] = 75
+    rgba[mask, 3] = 115 if is_red else 75
     rgba[boundary, 0] = color[0]
     rgba[boundary, 1] = color[1]
     rgba[boundary, 2] = color[2]
-    rgba[boundary, 3] = 240
+    rgba[boundary, 3] = 255 if is_red else 240
     return _encode_rgba_png(rgba)
 
 
 def _build_uncertainty_overlay(uncertainty: np.ndarray) -> str:
-    """Render SiNG boundary uncertainty heatmap (yellow -> orange -> red/magenta)."""
+    """Render prominent SiNG boundary uncertainty heatmap (amber -> orange -> red)."""
     h, w = uncertainty.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
     active = uncertainty > 0.15
     u = np.clip((uncertainty - 0.15) / 0.85, 0.0, 1.0)
-    rgba[active, 0] = 255
-    rgba[active, 1] = (220 * (1.0 - u[active])).astype(np.uint8)
-    rgba[active, 2] = (90 * u[active]).astype(np.uint8)
-    rgba[active, 3] = (200 * u[active] + 30).astype(np.uint8)
+    rgba[active, 0] = 245
+    rgba[active, 1] = (180 * (1.0 - u[active])).astype(np.uint8)
+    rgba[active, 2] = 15
+    rgba[active, 3] = np.clip(225 * u[active] + 55, 0, 255).astype(np.uint8)
     return _encode_rgba_png(rgba)
 
 
 def _build_delta_overlay(delta_map: np.ndarray) -> str:
-    """Render spatial delta: +1 added (emerald), -1 removed (rose)."""
+    """Render spatial delta: +1 added (emerald), -1 removed (red)."""
     h, w = delta_map.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
     added = delta_map == 1
     removed = delta_map == -1
-    rgba[added] = [16, 185, 129, 175]
-    rgba[removed] = [244, 63, 94, 175]
+    rgba[added] = [16, 185, 129, 210]
+    rgba[removed] = [235, 32, 32, 225]
     return _encode_rgba_png(rgba)
 
 
@@ -151,8 +187,8 @@ def _encode_atlas_id_map(atlas_2d: np.ndarray) -> str:
 
 
 def _build_brain_silhouette(mri_2d: np.ndarray, atlas_2d: np.ndarray) -> str:
-    """Render a clean anatomical brain silhouette with subtle Harvard-Oxford borders (no MRI noise)."""
-    from scipy.ndimage import binary_erosion
+    """Render a smooth anatomical brain cross-section with Harvard-Oxford region borders."""
+    from scipy.ndimage import binary_erosion, gaussian_filter
 
     h, w = mri_2d.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
@@ -160,15 +196,22 @@ def _build_brain_silhouette(mri_2d: np.ndarray, atlas_2d: np.ndarray) -> str:
     if not np.any(brain):
         return _encode_rgba_png(rgba)
 
-    rgba[brain] = [26, 32, 44, 255]
+    # Smooth MRI tissue intensity into subtle slate-blue anatomical shading (gyri/sulci/ventricles)
+    smooth_mri = gaussian_filter(mri_2d.astype(np.float32), sigma=0.9)
+    norm = np.clip(smooth_mri / 255.0, 0.0, 1.0)
+    rgba[brain, 0] = (18 + 52 * norm[brain]).astype(np.uint8)
+    rgba[brain, 1] = (24 + 62 * norm[brain]).astype(np.uint8)
+    rgba[brain, 2] = (36 + 78 * norm[brain]).astype(np.uint8)
+    rgba[brain, 3] = 255
+
     outer_edge = brain ^ binary_erosion(brain)
-    rgba[outer_edge] = [71, 85, 105, 255]
+    rgba[outer_edge] = [94, 110, 134, 255]
 
     reg_border = np.zeros((h, w), dtype=bool)
     reg_border[:-1, :] |= atlas_2d[:-1, :] != atlas_2d[1:, :]
     reg_border[:, :-1] |= atlas_2d[:, :-1] != atlas_2d[:, 1:]
     reg_border &= atlas_2d > 0
-    rgba[reg_border] = [56, 68, 88, 220]
+    rgba[reg_border] = [74, 90, 114, 185]
     return _encode_rgba_png(rgba)
 
 
@@ -206,34 +249,32 @@ def _extract_mesh_3d(mask: np.ndarray, step_size: int = 2, sigma: float = 1.0, d
     }
 
 
-def _build_glass_brain_3d(flair_3d: np.ndarray, prob_3d: np.ndarray) -> dict:
-    """Extract 3D surface meshes for brain & tumor, plus boundary uncertainty hotspots."""
+def _build_glass_brain_3d(flair_3d: np.ndarray, probs_3d: np.ndarray) -> dict:
+    """Extract 3D surface meshes for brain shell, nested tumor sub-regions (WT/TC/ET), and extent."""
     brain_mesh = _extract_mesh_3d(flair_3d > 0, step_size=2, sigma=1.2, downsample=2)
-    tumor_mesh = _extract_mesh_3d(prob_3d >= 0.5, step_size=2, sigma=0.8, downsample=1)
+    wt_mesh = _extract_mesh_3d(probs_3d[REGION_CHANNELS["wt"]] >= 0.5, step_size=2, sigma=0.8, downsample=1)
+    tc_mesh = _extract_mesh_3d(probs_3d[REGION_CHANNELS["tc"]] >= 0.5, step_size=2, sigma=0.7, downsample=1)
+    et_mesh = _extract_mesh_3d(probs_3d[REGION_CHANNELS["et"]] >= 0.5, step_size=1, sigma=0.6, downsample=1)
 
-    p = np.clip(prob_3d.astype(np.float32), 1e-5, 1.0 - 1e-5)
-    entropy = -(p * np.log2(p) + (1.0 - p) * np.log2(1.0 - p))
-    unc_mask = (prob_3d >= 0.15) & (prob_3d <= 0.85) & (entropy >= 0.45)
-    unc_pts = _sample_points_3d(unc_mask, 1200)
-    unc_vals = (
-        [round(float(entropy[x, y, z]), 3) for x, y, z in unc_pts]
-        if len(unc_pts) > 0
-        else []
-    )
-    unc_xyz = (
-        {
-            "x": unc_pts[:, 0].astype(int).tolist(),
-            "y": unc_pts[:, 1].astype(int).tolist(),
-            "z": unc_pts[:, 2].astype(int).tolist(),
-        }
-        if len(unc_pts) > 0
-        else {"x": [], "y": [], "z": []}
-    )
+    wt_mask = probs_3d[REGION_CHANNELS["wt"]] >= 0.5
+    coords = np.argwhere(wt_mask)
+    if len(coords) > 0:
+        mins = coords.min(axis=0)
+        maxs = coords.max(axis=0)
+        extent_mm = [int(maxs[0] - mins[0] + 1), int(maxs[1] - mins[1] + 1), int(maxs[2] - mins[2] + 1)]
+        centroid = [round(float(coords[:, 0].mean()), 1), round(float(coords[:, 1].mean()), 1), round(float(coords[:, 2].mean()), 1)]
+    else:
+        extent_mm = [0, 0, 0]
+        centroid = None
 
     return {
+        "shape": list(flair_3d.shape),
         "brain_mesh": brain_mesh,
-        "tumor_mesh": tumor_mesh,
-        "uncertainty": {**unc_xyz, "u": unc_vals},
+        "wt_mesh": wt_mesh,
+        "tc_mesh": tc_mesh,
+        "et_mesh": et_mesh,
+        "extent_mm": extent_mm,
+        "centroid": centroid,
     }
 
 
@@ -362,6 +403,28 @@ def get_atlas_slice(
     }
 
 
+@app.get("/api/patients/{patient_id}/region_mesh")
+def get_region_mesh(
+    patient_id: str,
+    region_id: int = Query(..., ge=1),
+    atlas_type: AtlasType = Query("all"),
+) -> dict:
+    """Extract a 3D surface mesh for a single Harvard-Oxford brain region."""
+    try:
+        atlas_3d, atlas_labels = get_aligned_atlas_for_patient(patient_id, atlas_type)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    mesh = _extract_mesh_3d(atlas_3d == region_id, step_size=2, sigma=0.8, downsample=1)
+    return {
+        "region_id": region_id,
+        "region_name": atlas_labels.get(region_id, f"Region {region_id}"),
+        "mesh": mesh,
+    }
+
+
 @app.get("/api/patients/{patient_id}/analyze")
 def analyze_patient(
     patient_id: str,
@@ -392,7 +455,7 @@ def analyze_patient(
     reg_probs = probs[REGION_CHANNELS[region]]
     profile = compute_slice_uncertainty_profile(reg_probs, plane=plane)
     peak_unc_slice = max(profile, key=lambda r: (r["ambiguous_voxels"], r["mean_uncertainty"]))["slice"]
-    glass_brain_3d = _build_glass_brain_3d(pv.volumes["flair"], reg_probs)
+    glass_brain_3d = _build_glass_brain_3d(pv.volumes["flair"], probs)
 
     return {
         "patient_id": patient_id,

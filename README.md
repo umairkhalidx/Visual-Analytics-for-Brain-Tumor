@@ -76,7 +76,9 @@ cd ..
 
 ## Running the Application
 
-Open two terminals in the project root:
+Double-click **`start.bat`** in the project root (or run `.\start.bat` in a terminal) to launch both the FastAPI backend and Vite frontend and open the dashboard in your browser.
+
+Or run them manually in two separate terminals:
 
 **Terminal 1 — FastAPI Backend:**
 ```powershell

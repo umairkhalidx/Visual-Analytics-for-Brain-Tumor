@@ -9,9 +9,10 @@ from typing import Literal
 
 import nibabel as nib
 import numpy as np
+from nibabel.orientations import axcodes2ornt, ornt_transform
 from scipy.ndimage import zoom
 
-from backend.brats_loader import PROJECT_ROOT, load_patient_volumes
+from backend.brats_loader import PROJECT_ROOT, _find_nifti, get_patient_record, load_patient_volumes
 
 AtlasType = Literal["all", "cortical", "subcortical"]
 
@@ -23,6 +24,25 @@ SUB_NII = ATLAS_ROOT / "HarvardOxford" / "HarvardOxford-sub-maxprob-thr25-1mm.ni
 
 # Generic tissue classes in subcortical XML that we override with finer cortical labels when available.
 GENERIC_SUBCORTICAL_IDS = {1, 2, 3, 12, 13, 14}  # Cerebral WM, Cerebral Cortex, Lateral Ventricle
+
+
+def ensure_atlases_available() -> bool:
+    """Verify Harvard-Oxford atlases exist locally; download via nilearn if missing."""
+    required = (CORT_XML, CORT_NII, SUB_XML, SUB_NII)
+    if all(p.is_file() for p in required):
+        return True
+
+    print("[Startup] Harvard-Oxford atlases missing. Downloading via nilearn into nilearn_data/...")
+    try:
+        from nilearn import datasets
+
+        data_dir = str(PROJECT_ROOT / "nilearn_data")
+        datasets.fetch_atlas_harvard_oxford("cortl-maxprob-thr25-1mm", data_dir=data_dir)
+        datasets.fetch_atlas_harvard_oxford("sub-maxprob-thr25-1mm", data_dir=data_dir)
+        return all(p.is_file() for p in required)
+    except Exception as exc:
+        print(f"[Startup][WARNING] Failed to download Harvard-Oxford atlases: {exc}")
+        return False
 
 
 def _parse_atlas_xml(xml_path: Path, index_offset: int = 0) -> dict[int, str]:
@@ -39,19 +59,32 @@ def _parse_atlas_xml(xml_path: Path, index_offset: int = 0) -> dict[int, str]:
     return labels
 
 
+def _load_nii_in_target_ornt(nii_path: Path, target_axcodes: tuple[str, str, str]) -> np.ndarray:
+    """Load a 3D label NIfTI and reorient it to match target_axcodes (e.g. BraTS LPS)."""
+    img = nib.load(str(nii_path))
+    src_ornt = nib.io_orientation(img.affine)
+    dst_ornt = axcodes2ornt(target_axcodes)
+    transform = ornt_transform(src_ornt, dst_ornt)
+    data = np.rint(img.get_fdata(dtype=np.float32)).astype(np.int32)
+    return nib.apply_orientation(data, transform)
+
+
 @lru_cache(maxsize=3)
-def _load_mni_atlas(atlas_type: AtlasType = "all") -> tuple[np.ndarray, dict[int, str]]:
+def _load_mni_atlas(
+    atlas_type: AtlasType = "all",
+    target_axcodes: tuple[str, str, str] = ("L", "P", "S"),
+) -> tuple[np.ndarray, dict[int, str]]:
     """
-    Load 1mm Harvard-Oxford atlas in MNI space for 'cortical', 'subcortical', or 'all'.
+    Load 1mm Harvard-Oxford atlas reoriented to target_axcodes ('cortical', 'subcortical', or 'all').
     Returns (label_volume, id_to_name).
     """
     if atlas_type == "cortical":
-        cort_data = np.rint(nib.load(str(CORT_NII)).get_fdata(dtype=np.float32)).astype(np.int32)
+        cort_data = _load_nii_in_target_ornt(CORT_NII, target_axcodes)
         cort_labels = _parse_atlas_xml(CORT_XML, index_offset=0)
         return cort_data, cort_labels
 
     sub_offset = 1000
-    sub_data = np.rint(nib.load(str(SUB_NII)).get_fdata(dtype=np.float32)).astype(np.int32)
+    sub_data = _load_nii_in_target_ornt(SUB_NII, target_axcodes)
     sub_labels = _parse_atlas_xml(SUB_XML, index_offset=sub_offset)
 
     if atlas_type == "subcortical":
@@ -59,7 +92,7 @@ def _load_mni_atlas(atlas_type: AtlasType = "all") -> tuple[np.ndarray, dict[int
         return remapped, sub_labels
 
     # Combined 'all': cortical lateralized + specific deep subcortical nuclei
-    cort_data = np.rint(nib.load(str(CORT_NII)).get_fdata(dtype=np.float32)).astype(np.int32)
+    cort_data = _load_nii_in_target_ornt(CORT_NII, target_axcodes)
     cort_labels = _parse_atlas_xml(CORT_XML, index_offset=0)
 
     combined = cort_data.copy()
@@ -91,8 +124,11 @@ def get_aligned_atlas_for_patient(
     using nearest-neighbor resampling to preserve discrete anatomical region IDs.
     """
     pv = load_patient_volumes(patient_id)
+    record = get_patient_record(patient_id)
+    flair_path = _find_nifti(record.folder, record.id, "flair")
+    target_axcodes = nib.aff2axcodes(nib.load(str(flair_path)).affine) if flair_path else ("L", "P", "S")
     flair = pv.volumes["flair"]
-    mni_atlas, labels = _load_mni_atlas(atlas_type)
+    mni_atlas, labels = _load_mni_atlas(atlas_type, target_axcodes=target_axcodes)
 
     p_min, p_max = _bbox_of_nonzero(flair)
     a_min, a_max = _bbox_of_nonzero(mni_atlas)
